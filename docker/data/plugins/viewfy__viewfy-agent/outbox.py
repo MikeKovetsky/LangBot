@@ -424,16 +424,17 @@ def _build_markup(
 
 
 def _post_link(kind: str, payload: dict[str, Any], lang: str) -> tuple[str, str] | None:
-    """A scout draft card names its thread as a text link under the draft.
+    """A scout card names its thread as a text link at the end of the card.
 
     Sergii Kozyrev, 2026-11-14: every message in the group must carry a link
-    to the LinkedIn post. A button is not a link a reader can see or forward.
+    to the LinkedIn post, so a draft, an auto-queued and a failed card all
+    carry it. A button is not a link a reader can see or forward.
     """
     import i18n
 
     url = (payload.get("target_url") or "").strip()
     scout = kind == "scout_report" or payload.get("approve_with") == "scout_approve"
-    if not (scout and payload.get("needs_approval") and url.startswith("https://")):
+    if not (scout and url.startswith("https://")):
         return None
     return i18n.t(lang, "post_link"), url
 
@@ -476,6 +477,7 @@ async def deliver(plugin: ViewfyAgentPlugin, item: dict[str, Any]) -> str:
     # HTML then plain+markup stay on the same chat if Telegram rejects the parse mode.
     # A payload with edit_of rewrites the card already in the chat.
     edit_of = payload.get("edit_of") if isinstance(payload.get("edit_of"), dict) else None
+    link = _post_link(kind, payload, lang)
     sent = False
     message_id: int | None = None
     chat = chat_id.split("#", 1)[0]
@@ -485,9 +487,7 @@ async def deliver(plugin: ViewfyAgentPlugin, item: dict[str, Any]) -> str:
             "url" in b for row in markup.get("inline_keyboard", []) for b in row
         ):
             body_text = cta.strip_urls(text) or text
-        message_id = await _send_formatted(
-            plugin, chat, body_text, markup, edit_of=edit_of, link=_post_link(kind, payload, lang)
-        )
+        message_id = await _send_formatted(plugin, chat, body_text, markup, edit_of=edit_of, link=link)
         sent = message_id is not None
         if not sent:
             log.warning("outbox formatted send failed chat=%s", chat)
@@ -498,7 +498,9 @@ async def deliver(plugin: ViewfyAgentPlugin, item: dict[str, Any]) -> str:
         bot = (plugin.bot_uuid or "").strip()
         if not bot:
             raise RuntimeError("bot_uuid not configured")
-        chain = platform_message.MessageChain([platform_message.Plain(text=text)])
+        # This path has no buttons; the post link still goes out, as plain text.
+        _, _, plain_link = cta.link_lines(*link) if link else ("", "", "")
+        chain = platform_message.MessageChain([platform_message.Plain(text=text + plain_link)])
         target_type = "group" if chat.startswith("-") else "person"
         await plugin.send_message(
             bot_uuid=bot,

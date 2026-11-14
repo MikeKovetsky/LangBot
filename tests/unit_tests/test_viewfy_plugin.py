@@ -375,10 +375,13 @@ async def test_an_invite_start_typed_in_a_group_never_puts_a_sign_in_link_there(
     assert [url for _, _, url, _ in viewfy.sent] == [CONNECT]
 
 
-# Scout draft cards: Skip and one Copy and open button, and the thread as a text link (2026-11-14).
+# Scout cards (2026-11-14): a draft has Skip and one Copy and open button, and every card names its thread as a text
+# link.
 
 POST = 'https://www.linkedin.com/feed/update/urn:li:activity:7394/?a=(1)&b=2'
 HOP = 'https://api.viewfy.ai/co/0b0e9a0e-6a5f-4c57-9d0e-2f3f6a1f8f11'
+# The post as the card's last line in MarkdownV2; the closing bracket in the url is escaped.
+MD_LINK = '\n\n[Відкрити допис](https://www.linkedin.com/feed/update/urn:li:activity:7394/?a=(1\\)&b=2)'
 
 
 def _scout_card(**over) -> dict:
@@ -429,25 +432,32 @@ def test_a_card_with_no_draft_has_nothing_to_copy(plugin):
 
 
 class _Bot:
-    """The plugin as deliver() needs it; Telegram refuses the parse modes in `refuse`."""
+    """The plugin as deliver() needs it; Telegram refuses the parse modes in `refuse` (None is plain text)."""
 
     bot_token = 't'
     bot_uuid = 'b'
     llm_model_uuid = 'm'
 
-    def __init__(self, refuse=()):
-        self.refuse = refuse
+    def __init__(self, refuse=(), edit_gone=False):
+        self.refuse, self.edit_gone = refuse, edit_gone
         self.sent: list[dict] = []
         self.ingested: list[dict] = []
+        self.fallback: list[str] = []
 
     def lang_for(self, uid):
         return 'ua'
 
     async def _tg(self, method, body):
         self.sent.append({'method': method, **body})
+        if method == 'editMessageText' and self.edit_gone:
+            return {'ok': False, 'description': 'Bad Request: message to edit not found'}
         if body.get('parse_mode') in self.refuse:
             return {'ok': False, 'description': "Bad Request: can't parse entities"}
         return {'ok': True, 'result': {'message_id': 7}}
+
+    async def send_message(self, *, bot_uuid, target_type, target_id, message_chain):
+        """LangBot's own send, which deliver() falls back to when the Bot API sends nothing."""
+        self.fallback.append(''.join(part.text for part in message_chain))
 
     async def ingest(self, **kw):
         self.ingested.append(kw)
@@ -469,10 +479,7 @@ async def _deliver(monkeypatch, bot, payload, kind='scout_report'):
 async def test_a_scout_draft_card_names_the_post_as_a_text_link_under_the_draft(plugin, monkeypatch):
     sent = await _deliver(monkeypatch, _Bot(), _scout_card())
     assert sent['parse_mode'] == 'MarkdownV2'
-    # The link is the last line, under the fenced draft; the closing bracket in the url is escaped for MarkdownV2.
-    assert sent['text'].endswith(
-        '```\n\n[Відкрити допис](https://www.linkedin.com/feed/update/urn:li:activity:7394/?a=(1\\)&b=2)'
-    )
+    assert sent['text'].endswith('```' + MD_LINK), 'the link is the last line, under the fenced draft'
     assert 'evil.example' not in sent['text'], 'a link the model wrote never reaches the card'
     assert [b.get('url') for b in _buttons(sent['reply_markup'])] == [None, HOP]
 
@@ -492,19 +499,62 @@ async def test_the_post_link_survives_telegram_refusing_a_parse_mode(plugin, mon
 async def test_a_long_draft_never_pushes_the_post_link_off_the_card(plugin, monkeypatch):
     sent = await _deliver(monkeypatch, _Bot(), _scout_card(draft_text='word ' * 1200))
     assert len(sent['text']) <= 4000
-    assert sent['text'].endswith('[Відкрити допис](https://www.linkedin.com/feed/update/urn:li:activity:7394/?a=(1\\)&b=2)')
+    assert sent['text'].endswith(MD_LINK)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['queued', 'failed'])
+async def test_an_auto_queued_or_failed_scout_card_names_the_post_too(plugin, monkeypatch, outcome):
+    """Sergii's words are every message in the group, not only the cards that wait for a decision."""
+    card = _scout_card(
+        outcome=outcome, needs_approval=False, approve_with=None, draft_text='', copy_open_url=None, reason='x'
+    )
+    sent = await _deliver(monkeypatch, _Bot(), card)
+    assert 'reply_markup' not in sent, 'a card that waits for nothing has no buttons'
+    assert sent['text'].endswith(MD_LINK)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'kind,over',
     [
-        ('scout_report', {'needs_approval': False, 'outcome': 'queued'}),
         ('scout_report', {'target_url': 'http://insecure.test/x'}),
         ('scout_report', {'target_url': ''}),
         ('link_report', {'approve_with': 'links', 'outcome': 'pitched'}),
+        ('daily_digest', {'approve_with': None, 'outcome': 'morning', 'product_id': 'p'}),
     ],
 )
-async def test_only_a_scout_draft_card_with_an_https_thread_gets_the_post_link(plugin, monkeypatch, kind, over):
+async def test_only_a_scout_card_with_an_https_thread_gets_the_post_link(plugin, monkeypatch, kind, over):
     sent = await _deliver(monkeypatch, _Bot(), _scout_card(**over), kind=kind)
     assert 'Відкрити допис' not in sent['text']
+
+
+@pytest.mark.asyncio
+async def test_a_card_telegram_refuses_in_every_parse_mode_still_names_the_post(plugin, monkeypatch):
+    """LangBot's own send carries no buttons, so the post link goes out in its text."""
+    bot = _Bot(refuse=('MarkdownV2', 'HTML', None))
+    await _deliver(monkeypatch, bot, _scout_card())
+    (text,) = bot.fallback
+    assert text.endswith(f'```\n\nВідкрити допис: {POST}')
+
+
+@pytest.mark.asyncio
+async def test_a_card_deleted_before_its_edit_is_sent_fresh_with_the_post_link(plugin):
+    import outbox
+
+    bot = _Bot(edit_gone=True)
+    link = ('Відкрити допис', POST)
+    mid = await outbox._send_formatted(bot, '-1', 'card', None, edit_of={'message_id': 5}, link=link)
+    assert mid == 7 and [s['method'] for s in bot.sent] == ['editMessageText', 'sendMessage']
+    assert 'message_id' not in bot.sent[-1]
+    assert bot.sent[-1]['text'] == 'card' + MD_LINK
+
+
+def test_the_post_link_escapes_what_each_parse_mode_needs(plugin):
+    import cta
+
+    md, htm, plain = cta.link_lines('Open (the) post.', 'https://x.test/a\\b)c?d=1&e="2"')
+    # MarkdownV2: specials escaped in the label; only \ and ) inside the url's (...).
+    assert md == '\n\n[Open \\(the\\) post\\.](https://x.test/a\\\\b\\)c?d=1&e="2")'
+    assert htm == '\n\n<a href="https://x.test/a\\b)c?d=1&amp;e=&quot;2&quot;">Open (the) post.</a>'
+    assert plain == '\n\nOpen (the) post.: https://x.test/a\\b)c?d=1&e="2"'
