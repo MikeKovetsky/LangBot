@@ -102,6 +102,16 @@ def url_btn(text: str, url: str, *, primary: bool = True) -> dict[str, Any]:
     return btn
 
 
+def link_lines(label: str, url: str) -> tuple[str, str, str]:
+    """One text link under a card, for MarkdownV2, HTML and plain text."""
+    md_url = url.replace("\\", "\\\\").replace(")", "\\)")
+    return (
+        f"\n\n[{_mdv2_escape(label)}]({md_url})",
+        f'\n\n<a href="{html.escape(url, quote=True)}">{html.escape(label)}</a>',
+        f"\n\n{label}: {url}",
+    )
+
+
 def copy_btn(text: str, value: str) -> dict[str, Any]:
     """Native clipboard button. Bot API caps copy_text at 256 chars."""
     return {"text": text[:64], "copy_text": {"text": value[:256]}}

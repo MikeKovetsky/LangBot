@@ -44,19 +44,22 @@ async def _send_formatted(
     markup: dict[str, Any] | None,
     *,
     edit_of: dict[str, Any] | None = None,
+    link: tuple[str, str] | None = None,
 ) -> int | None:
     """MarkdownV2 (markdown_card) → HTML → plain. Always the same chat.
 
     Returns the Telegram message id, or None when nothing went out. With
     `edit_of` the existing card is rewritten in place; a card the founder
-    deleted falls back to a fresh send.
+    deleted falls back to a fresh send. `link` (label, url) is one text link
+    under the body, kept whole whatever the body's length.
     """
     import cta
 
+    md, htm, plain = cta.link_lines(*link) if link else ("", "", "")
     attempts: list[tuple[str | None, str]] = [
-        ("MarkdownV2", cta.markdownv2_from_markdownish(body_text)[:4000]),
-        ("HTML", cta.html_from_markdownish(body_text)[:4000]),
-        (None, body_text[:4000]),
+        ("MarkdownV2", cta.markdownv2_from_markdownish(body_text)[: 4000 - len(md)] + md),
+        ("HTML", cta.html_from_markdownish(body_text)[: 4000 - len(htm)] + htm),
+        (None, body_text[: 4000 - len(plain)] + plain),
     ]
     method = "editMessageText" if edit_of else "sendMessage"
     last_desc: str | None = None
@@ -84,7 +87,7 @@ async def _send_formatted(
             return int(edit_of.get("message_id"))
         if edit_of and any(s in low for s in _EDIT_GONE):
             log.info("outbox card %s gone from chat %s, sending fresh", edit_of.get("message_id"), chat_id)
-            return await _send_formatted(plugin, chat_id, body_text, markup)
+            return await _send_formatted(plugin, chat_id, body_text, markup, link=link)
         log.warning("outbox %s %s failed: %s", method, parse_mode or "plain", last_desc)
         if _group_gone(chat_id, last_desc):
             raise GroupGone(last_desc or "bot left group")
@@ -394,25 +397,45 @@ def _build_markup(
     target_url = (payload.get("target_url") or "").strip()
     action_id = (payload.get("action_id") or "").strip()
     if payload.get("needs_approval"):
-        # Scout: one row — Skip, Copy, Open thread. Autopost is off on these
-        # cards, so no button may read as the bot posting. copy_text caps at
-        # 256; longer drafts still get the button (first 256) and the fenced
-        # body stays tap-to-copy for the rest.
+        # Scout: one row — Skip, Copy and open. Autopost is off on these cards,
+        # so no button may read as the bot posting. A Telegram button is a link
+        # or a copy, never both, so Copy and open is a link to Viewfy's page
+        # that copies the whole draft and forwards to the thread. A payload
+        # without that page keeps Copy (copy_text caps at 256; the fenced body
+        # stays tap-to-copy for the rest) and Open thread.
         row: list[dict[str, Any]] = []
         draft = (payload.get("draft_text") or "").strip()
+        copy_open = (payload.get("copy_open_url") or "").strip()
         if action_id:
             row.append(
                 cta.cb_btn(i18n.t(lang, "reject_btn"), f"vf:reject:{action_id}", style="danger"),
             )
-        if draft:
-            row.append(cta.copy_btn(i18n.t(lang, "copy_btn"), draft))
-        if target_url.startswith("https://") and target_url != button_url:
-            row.append(cta.url_btn(i18n.t(lang, "thread_btn"), target_url))
+        if draft and copy_open.startswith("https://"):
+            row.append(cta.url_btn(i18n.t(lang, "copy_open_btn"), copy_open))
+        else:
+            if draft:
+                row.append(cta.copy_btn(i18n.t(lang, "copy_btn"), draft))
+            if target_url.startswith("https://") and target_url != button_url:
+                row.append(cta.url_btn(i18n.t(lang, "thread_btn"), target_url))
         if row:
             rows.append(row)
 
     return cta.keyboard(rows) if rows else None
 
+
+def _post_link(kind: str, payload: dict[str, Any], lang: str) -> tuple[str, str] | None:
+    """A scout draft card names its thread as a text link under the draft.
+
+    Sergii Kozyrev, 2026-11-14: every message in the group must carry a link
+    to the LinkedIn post. A button is not a link a reader can see or forward.
+    """
+    import i18n
+
+    url = (payload.get("target_url") or "").strip()
+    scout = kind == "scout_report" or payload.get("approve_with") == "scout_approve"
+    if not (scout and payload.get("needs_approval") and url.startswith("https://")):
+        return None
+    return i18n.t(lang, "post_link"), url
 
 
 async def deliver(plugin: ViewfyAgentPlugin, item: dict[str, Any]) -> str:
@@ -462,7 +485,9 @@ async def deliver(plugin: ViewfyAgentPlugin, item: dict[str, Any]) -> str:
             "url" in b for row in markup.get("inline_keyboard", []) for b in row
         ):
             body_text = cta.strip_urls(text) or text
-        message_id = await _send_formatted(plugin, chat, body_text, markup, edit_of=edit_of)
+        message_id = await _send_formatted(
+            plugin, chat, body_text, markup, edit_of=edit_of, link=_post_link(kind, payload, lang)
+        )
         sent = message_id is not None
         if not sent:
             log.warning("outbox formatted send failed chat=%s", chat)

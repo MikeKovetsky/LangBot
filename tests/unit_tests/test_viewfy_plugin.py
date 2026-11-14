@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 PLUGIN = Path(__file__).resolve().parents[2] / 'docker/data/plugins/viewfy__viewfy-agent'
-MODULES = ('main', 'tool_call', 'cta', 'i18n', 'voice')
+MODULES = ('main', 'tool_call', 'cta', 'i18n', 'voice', 'outbox')
 VIEWFY = {'name': 'Viewfy | He gets you users while you ship', 'domain': 'viewfy.ai'}
 
 
@@ -373,3 +373,138 @@ async def test_an_invite_start_typed_in_a_group_never_puts_a_sign_in_link_there(
     assert [path for _, path, _ in viewfy.asked if path.endswith('/product_invite/claim')] == []
     assert viewfy.connect_offers == ['777']
     assert [url for _, _, url, _ in viewfy.sent] == [CONNECT]
+
+
+# Scout draft cards: Skip and one Copy and open button, and the thread as a text link (2026-11-14).
+
+POST = 'https://www.linkedin.com/feed/update/urn:li:activity:7394/?a=(1)&b=2'
+HOP = 'https://api.viewfy.ai/co/0b0e9a0e-6a5f-4c57-9d0e-2f3f6a1f8f11'
+
+
+def _scout_card(**over) -> dict:
+    card = {
+        'outcome': 'draft',
+        'needs_approval': True,
+        'approve_with': 'scout_approve',
+        'action_id': '0b0e9a0e-6a5f-4c57-9d0e-2f3f6a1f8f11',
+        'draft_text': 'Listening while speaking is the hard part!',
+        'target_url': POST,
+        'copy_open_url': HOP,
+    }
+    return {**card, **over}
+
+
+def _buttons(markup) -> list[dict]:
+    assert len(markup['inline_keyboard']) == 1, 'a scout card has one row of buttons'
+    return markup['inline_keyboard'][0]
+
+
+@pytest.mark.parametrize(
+    'lang,label', [('ua', 'Скопіювати і відкрити'), ('en', 'Copy and open'), ('ru', 'Скопировать и открыть')]
+)
+def test_a_scout_draft_card_has_skip_and_one_copy_and_open_button(plugin, lang, label):
+    import outbox
+
+    skip, go = _buttons(outbox._build_markup(_scout_card(), lang, kind='scout_report'))
+    assert skip['callback_data'] == 'vf:reject:0b0e9a0e-6a5f-4c57-9d0e-2f3f6a1f8f11'
+    assert go['text'] == label and go['url'] == HOP
+    assert 'copy_text' not in go, 'a Telegram button is a link or a copy, never both'
+
+
+@pytest.mark.parametrize('hop', [None, '', 'http://localhost:9000/co/1'])
+def test_a_card_without_the_copy_and_open_page_keeps_copy_and_open_thread(plugin, hop):
+    """Cards queued before the page existed, and a link Telegram would drop, still copy and open."""
+    import outbox
+
+    skip, copy, thread = _buttons(outbox._build_markup(_scout_card(copy_open_url=hop), 'ua', kind='scout_report'))
+    assert copy['text'] == 'Скопіювати' and copy['copy_text'] == {'text': 'Listening while speaking is the hard part!'}
+    assert thread['text'] == 'Відкрити тред' and thread['url'] == POST
+
+
+def test_a_card_with_no_draft_has_nothing_to_copy(plugin):
+    import outbox
+
+    skip, thread = _buttons(outbox._build_markup(_scout_card(draft_text=''), 'en', kind='scout_report'))
+    assert thread['url'] == POST and thread['text'] == 'Open thread'
+
+
+class _Bot:
+    """The plugin as deliver() needs it; Telegram refuses the parse modes in `refuse`."""
+
+    bot_token = 't'
+    bot_uuid = 'b'
+    llm_model_uuid = 'm'
+
+    def __init__(self, refuse=()):
+        self.refuse = refuse
+        self.sent: list[dict] = []
+        self.ingested: list[dict] = []
+
+    def lang_for(self, uid):
+        return 'ua'
+
+    async def _tg(self, method, body):
+        self.sent.append({'method': method, **body})
+        if body.get('parse_mode') in self.refuse:
+            return {'ok': False, 'description': "Bad Request: can't parse entities"}
+        return {'ok': True, 'result': {'message_id': 7}}
+
+    async def ingest(self, **kw):
+        self.ingested.append(kw)
+
+
+async def _deliver(monkeypatch, bot, payload, kind='scout_report'):
+    import outbox
+
+    async def intro(plugin, kind, payload, *, lang='en'):
+        return 'Для LinkedIn готова чернетка. Дивись https://evil.example/x'
+
+    monkeypatch.setattr(outbox, 'rewrite', intro)
+    item = {'id': 1, 'kind': kind, 'payload': payload, 'telegram_user_id': '42', 'telegram_chat_id': '-5568064465'}
+    await outbox.deliver(bot, item)
+    return bot.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_scout_draft_card_names_the_post_as_a_text_link_under_the_draft(plugin, monkeypatch):
+    sent = await _deliver(monkeypatch, _Bot(), _scout_card())
+    assert sent['parse_mode'] == 'MarkdownV2'
+    # The link is the last line, under the fenced draft; the closing bracket in the url is escaped for MarkdownV2.
+    assert sent['text'].endswith(
+        '```\n\n[Відкрити допис](https://www.linkedin.com/feed/update/urn:li:activity:7394/?a=(1\\)&b=2)'
+    )
+    assert 'evil.example' not in sent['text'], 'a link the model wrote never reaches the card'
+    assert [b.get('url') for b in _buttons(sent['reply_markup'])] == [None, HOP]
+
+
+@pytest.mark.asyncio
+async def test_the_post_link_survives_telegram_refusing_a_parse_mode(plugin, monkeypatch):
+    html_card = await _deliver(monkeypatch, _Bot(refuse=('MarkdownV2',)), _scout_card())
+    assert html_card['parse_mode'] == 'HTML'
+    assert html_card['text'].endswith(
+        '<a href="https://www.linkedin.com/feed/update/urn:li:activity:7394/?a=(1)&amp;b=2">Відкрити допис</a>'
+    )
+    plain = await _deliver(monkeypatch, _Bot(refuse=('MarkdownV2', 'HTML')), _scout_card())
+    assert 'parse_mode' not in plain and plain['text'].endswith(f'Відкрити допис: {POST}')
+
+
+@pytest.mark.asyncio
+async def test_a_long_draft_never_pushes_the_post_link_off_the_card(plugin, monkeypatch):
+    sent = await _deliver(monkeypatch, _Bot(), _scout_card(draft_text='word ' * 1200))
+    assert len(sent['text']) <= 4000
+    assert sent['text'].endswith('[Відкрити допис](https://www.linkedin.com/feed/update/urn:li:activity:7394/?a=(1\\)&b=2)')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'kind,over',
+    [
+        ('scout_report', {'needs_approval': False, 'outcome': 'queued'}),
+        ('scout_report', {'target_url': 'http://insecure.test/x'}),
+        ('scout_report', {'target_url': ''}),
+        ('link_report', {'approve_with': 'links', 'outcome': 'pitched'}),
+    ],
+)
+async def test_only_a_scout_draft_card_with_an_https_thread_gets_the_post_link(plugin, monkeypatch, kind, over):
+    sent = await _deliver(monkeypatch, _Bot(), _scout_card(**over), kind=kind)
+    assert 'Відкрити допис' not in sent['text']
