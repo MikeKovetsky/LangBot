@@ -116,7 +116,7 @@ def test_vf_decision_edit_keeps_entities():
     message.entities = [entity]
 
     kwargs = vf_decision_edit_kwargs(message, 'approve')
-    assert kwargs['text'].endswith('\n\n✅ Approve')
+    assert kwargs['text'].endswith('\n\n✅ Queued — the operator posts it')
     assert kwargs['text'].startswith(message.text)
     assert kwargs['entities'] == [entity]
     assert kwargs['reply_markup'] is None
@@ -127,8 +127,17 @@ def test_vf_decision_edit_without_entities_stays_plain():
     message.text = 'quiet morning'
     message.entities = None
     kwargs = vf_decision_edit_kwargs(message, 'reject')
-    assert kwargs['text'] == 'quiet morning\n\n✕ Reject'
+    assert kwargs['text'] == 'quiet morning\n\n✕ Skipped'
     assert 'entities' not in kwargs
+
+
+def test_vf_decision_edit_keeps_link_previews_off():
+    """A scout card ends with its post's text link; the card went out without a preview, and Skip keeps it so."""
+    message = MagicMock()
+    message.text = 'draft ready.\n\nВідкрити допис'
+    message.entities = [MagicMock(type='text_link', offset=14, length=14, url='https://www.linkedin.com/feed/update/1')]
+    for decision in ('approve', 'reject'):
+        assert vf_decision_edit_kwargs(message, decision)['link_preview_options'].is_disabled is True
 
 
 def test_telegram_select_field_options_are_extracted():

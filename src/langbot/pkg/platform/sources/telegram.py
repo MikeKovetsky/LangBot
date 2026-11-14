@@ -70,7 +70,9 @@ def vf_decision_edit_kwargs(message, decision: str) -> dict:
 
     edit_message_text without entities/parse_mode flattens HTML/MarkdownV2
     (fenced draft + bold) into raw backticks. Offsets stay valid because we
-    only append after the existing text.
+    only append after the existing text. Link previews stay off, as on the
+    card's send: an edit without link_preview_options gets the preview of the
+    first link, and a scout card ends with its post's link.
     """
     # Approve only queues: no server sender exists for community replies, the
     # founder (extension) or the operator posts. The stamp must not imply "sent".
@@ -83,6 +85,7 @@ def vf_decision_edit_kwargs(message, decision: str) -> dict:
     kwargs: dict = {
         'text': f'{original}\n\n{stamp}',
         'reply_markup': None,
+        'link_preview_options': telegram.LinkPreviewOptions(is_disabled=True),
     }
     if entities:
         kwargs['entities'] = entities
