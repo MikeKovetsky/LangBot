@@ -93,9 +93,10 @@ def _slim_generic(out: dict[str, Any], tool_name: str) -> dict[str, Any]:
 # What a scout channel row keeps when its brief is left out.
 _SCOUT_CHANNEL_KEEP = ("channel", "label", "active", "auto", "daily_cap", "standing")
 # What a scout answer keeps when the rest of it (hunt brief, venues, skip list) is left out.
-# linkedin_targets and linkedin_following are the counts beside the watch list: without them a
-# cut answer carries only linkedin_watch_total, the watch list's own size, and the model says
-# that as everyone followed (Competera, 2026-11-30: "following 20", 5,262 more on the target list).
+# linkedin_targets and linkedin_following count the target accounts list and everyone followed on
+# either list. Without them a cut answer's only count is linkedin_watch_total, the watch list's own
+# size, the number the bot already gave as everyone followed (Competera, 2026-11-30: "following
+# 20" from the backend's summary, with 5,262 more on the target accounts list).
 _SCOUT_CORE = (
     "channels", "linkedin_watch", "linkedin_targets", "linkedin_following", "briefs_left_out", "channels_off_left_out",
 )
@@ -130,9 +131,12 @@ def _watch_head(out: dict[str, Any], data: dict[str, Any], watch: list) -> dict[
 def _slim_scout(out: dict[str, Any]) -> dict[str, Any]:
     """The scout tool's answer without the channel briefs, then without the channels that are off.
     Past that the rest of the answer (hunt brief, venues, skip list) stays beside the LinkedIn watch
-    list while it takes under half the reply, and is left out, named in left_out, when it takes more
-    or leaves no room for one profile. The list is cut last, to its longest head, with its total and
-    the cut said in the summary.
+    list and the counts of everyone followed while it takes under half the reply, and is left out,
+    named in left_out, when it takes more or leaves no room for one profile. The list is cut last,
+    to its longest head, with its total and the cut said in the summary. An empty watch list takes
+    the same path: a product can follow its target accounts list alone, and the generic cut drops
+    that count from data, keeps only the summary's first 1,500 characters, where the count comes
+    last, and keeps no channel.
 
     `scout action=get` carries every channel's whole brief, about 7,000 characters each: Competera's
     21 channels answered about 100,000 characters, the generic cut left the summary alone, and asked
@@ -156,8 +160,7 @@ def _slim_scout(out: dict[str, Any]) -> dict[str, Any]:
         if len(_dumps(slim)) <= TOOL_JSON_MAX:
             return slim
     watch = data.get("linkedin_watch")
-    if not (isinstance(watch, list) and watch):
-        return _slim_generic(out, "scout")
+    watch = watch if isinstance(watch, list) else []
     rest = {k: v for k, v in data.items() if k not in _SCOUT_CORE}
     core = {k: v for k, v in data.items() if k in _SCOUT_CORE}
     core["left_out"] = sorted(k for k, v in rest.items() if v not in (None, "", [], {}))

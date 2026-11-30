@@ -174,6 +174,25 @@ def test_a_cut_scout_answer_keeps_the_count_of_everyone_followed(plugin):
     assert data['linkedin_targets'] == 5262 and data['linkedin_following'] == 5412
 
 
+def test_a_cut_scout_answer_with_no_watch_list_keeps_its_channels_and_the_count_of_everyone_followed(plugin):
+    """A product can follow its target accounts list alone. With an empty watch list the generic cut dropped every
+    channel and the count from data, and kept the summary's first 1,500 characters, where the count comes last."""
+    _, tool_call = plugin
+    answer = _scout(21, 0, active=21)
+    skipped = [f'author{i}' for i in range(150)]
+    answer['summary'] = (
+        f'21 channels; full_access for none; hunt brief set; skip @{", @".join(skipped)}; '
+        'following 5,261 LinkedIn profiles in all: 0 on the watch list and 5,261 on the target accounts list'
+    )
+    answer['data'].update(hunt='h' * 6000, skip_authors=skipped, linkedin_targets=5261, linkedin_following=5261)
+    out, _ = tool_call._fit_tool_json('scout', answer)
+    assert len(tool_call._dumps(out)) <= tool_call.TOOL_JSON_MAX and 'error' not in out
+    assert out['summary'] == answer['summary']
+    data = out['data']
+    assert data['linkedin_following'] == 5261 and data['linkedin_targets'] == 5261 and data['linkedin_watch'] == []
+    assert data['left_out'] == ['hunt', 'skip_authors'] and len(data['channels']) == 21
+
+
 def test_the_scout_prompt_the_model_reads_says_to_count_everyone_followed():
     """LangBot hands the model a tool's spec.llm_prompt as its description (provider/tools/loaders/plugin.py);
     metadata.description, where the backend's registry says to count both LinkedIn lists, only reaches the UI.
