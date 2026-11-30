@@ -25,10 +25,15 @@ spec:
     call action=watch with every link as profiles; to stop following someone, action=unwatch.
     Relay the reply as it reads: how many were added or removed, any link that was not a profile
     (ask for the linkedin.com/in/... one) or over the profile limit, and when the posts are
-    read, or that LinkedIn reading is switched off for this product if the reply says so. Never
-    say a list changed unless the call succeeded and the reply says profiles were added or
-    removed. action=set is for post_access and needs the policy scope, which this chat does not
-    have; do not offer it.
+    read, or that LinkedIn reading is switched off for this product if the reply says so. Scout
+    follows LinkedIn people on two lists: the watch list, whose profiles come as linkedin_watch,
+    and the target accounts list, the founder's buyer list loaded by the Viewfy team, which
+    comes only as a count (linkedin_targets). When you say how many LinkedIn profiles are
+    followed, give the linkedin_following number, both lists with each person counted once, as
+    the reply words it, never the watch list's size or linkedin_watch_total alone; profiles you
+    list are the watch list's, so say that. Never say a list changed unless the call succeeded
+    and the reply says profiles were added or removed. action=set is for post_access and needs
+    the policy scope, which this chat does not have; do not offer it.
 execution:
   python:
     path: scout.py

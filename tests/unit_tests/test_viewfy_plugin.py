@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+import yaml
 
 PLUGIN = Path(__file__).resolve().parents[2] / 'docker/data/plugins/viewfy__viewfy-agent'
 MODULES = ('main', 'tool_call', 'cta', 'i18n', 'voice', 'outbox')
@@ -171,6 +172,16 @@ def test_a_cut_scout_answer_keeps_the_count_of_everyone_followed(plugin):
     data = out['data']
     assert data['left_out'] == ['hunt'] and data['linkedin_watch_total'] == 150
     assert data['linkedin_targets'] == 5262 and data['linkedin_following'] == 5412
+
+
+def test_the_scout_prompt_the_model_reads_says_to_count_everyone_followed():
+    """LangBot hands the model a tool's spec.llm_prompt as its description (provider/tools/loaders/plugin.py);
+    metadata.description, where the backend's registry says to count both LinkedIn lists, only reaches the UI.
+    On 2026-11-30 the bot told Competera "following 20" with 5,262 more on the target accounts list."""
+    manifest = yaml.safe_load((PLUGIN / 'components/tools/scout.yaml').read_text())
+    prompt = ' '.join(manifest['spec']['llm_prompt'].split())
+    assert 'give the linkedin_following number' in prompt
+    assert "never the watch list's size or linkedin_watch_total alone" in prompt
 
 
 def test_a_scout_answer_that_fits_goes_through_whole(plugin):
