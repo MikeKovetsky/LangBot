@@ -93,7 +93,12 @@ def _slim_generic(out: dict[str, Any], tool_name: str) -> dict[str, Any]:
 # What a scout channel row keeps when its brief is left out.
 _SCOUT_CHANNEL_KEEP = ("channel", "label", "active", "auto", "daily_cap", "standing")
 # What a scout answer keeps when the rest of it (hunt brief, venues, skip list) is left out.
-_SCOUT_CORE = ("channels", "linkedin_watch", "briefs_left_out", "channels_off_left_out")
+# linkedin_targets and linkedin_following are the counts beside the watch list: without them a
+# cut answer carries only linkedin_watch_total, the watch list's own size, and the model says
+# that as everyone followed (Competera, 2026-11-30: "following 20", 5,262 more on the target list).
+_SCOUT_CORE = (
+    "channels", "linkedin_watch", "linkedin_targets", "linkedin_following", "briefs_left_out", "channels_off_left_out",
+)
 
 
 def _watch_head(out: dict[str, Any], data: dict[str, Any], watch: list) -> dict[str, Any] | None:

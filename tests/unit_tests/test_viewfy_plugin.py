@@ -159,6 +159,20 @@ def test_the_rest_gives_way_when_it_leaves_the_list_no_room(plugin):
     assert data['left_out'] == ['hunt'] and len(data['channels']) == 21
 
 
+def test_a_cut_scout_answer_keeps_the_count_of_everyone_followed(plugin):
+    """The backend counts the target accounts list beside the watch list. When the rest of the answer is left out
+    to fit, those two counts stay, or the only number left is the watch list's own size."""
+    _, tool_call = plugin
+    answer = _scout(21, 150, active=21)
+    answer['summary'] += '; blogs ' + ', '.join(f'blog{i}.example.com' for i in range(50))
+    answer['data'].update(hunt='h' * 2900, linkedin_targets=5262, linkedin_following=5412)
+    out, _ = tool_call._fit_tool_json('scout', answer)
+    assert len(tool_call._dumps(out)) <= tool_call.TOOL_JSON_MAX
+    data = out['data']
+    assert data['left_out'] == ['hunt'] and data['linkedin_watch_total'] == 150
+    assert data['linkedin_targets'] == 5262 and data['linkedin_following'] == 5412
+
+
 def test_a_scout_answer_that_fits_goes_through_whole(plugin):
     _, tool_call = plugin
     small = {'summary': 'Added 1', 'data': {'added': ['x'], 'linkedin_watch': ['a', 'b']}}
