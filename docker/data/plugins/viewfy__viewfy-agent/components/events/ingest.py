@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 import sys
@@ -13,6 +14,9 @@ from langbot_plugin.api.entities.builtin.provider import message as provider_mes
 _START_RE = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?(?:\s|$)", re.IGNORECASE)
 # A group's Join button is t.me/<bot>?start=inv_<token>: Telegram opens the DM and sends this.
 _INVITE_START_RE = re.compile(r"^/start(?:@[A-Za-z0-9_]+)?\s+inv_([A-Za-z0-9_-]{8,200})\s*$")
+
+# What telegram.py sends into the chat for a tap on a card's Skip button (`vf:reject:<id>`).
+_SKIP_TAP_RE = re.compile(r"^reject action_id=([0-9a-fA-F-]{36})$")
 
 # Sibling i18n lives at plugin root.
 _root = str(Path(__file__).resolve().parents[2])
@@ -207,6 +211,11 @@ async def _group_context_block(plugin, chat_id: str, current_text: str) -> str:
         text = (row.get("text") or "").strip()
         if not text or text == cur:
             continue
+        if _SKIP_TAP_RE.match(text):
+            # Shown as typed, a tap reads as a request still waiting for the model.
+            if not (row.get("meta") or {}).get("skipped"):
+                continue
+            text = "(tapped Skip on a draft card; that draft is skipped, nothing to do)"
         who = (row.get("sender_name") or "").strip() or f"tg:{row.get('telegram_user_id')}"
         lines.append(f"[{who}]: {text[:GROUP_CTX_LINE_CHARS]}")
     lines = lines[-GROUP_CTX_LINES:]
@@ -260,6 +269,74 @@ async def _inject_recent_outs(plugin, tg_id: str, event) -> None:
         log.info("injected %s outbox message(s) into prompt for %s", added, tg_id)
 
 
+async def _skip_draft(plugin, action_id: str, tg_id: str, chat_id: str) -> str:
+    """Reject one draft on Viewfy: `skipped`, `late` (no longer waiting) or `failed`.
+
+    A dropped answer is asked once more: the reject may have landed, and a second one on a rejected
+    draft changes nothing and says so.
+    """
+    for _ in range(2):
+        try:
+            raw = await plugin.call_agent(
+                "scout_approve", {"action_id": action_id, "decision": "reject"}, tg_id, chat_id
+            )
+            out = json.loads(raw)
+        except Exception:
+            log.exception("skip tap failed action=%s", action_id)
+            return "failed"
+        if not isinstance(out, dict):
+            return "failed"
+        status = out.get("_http_status")
+        if status is None:
+            # An unlinked tapper gets a Connect or Join button here, and no draft is touched.
+            data = out.get("data") if isinstance(out.get("data"), dict) else {}
+            return "failed" if out.get("error") or data.get("button_sent") else "skipped"
+        if status and status < 500:
+            break
+    detail = out.get("detail") if isinstance(out.get("detail"), dict) else {}
+    if (detail.get("data") or {}).get("code") == "conflict":
+        return "skipped" if "is rejected" in str(detail.get("error") or "") else "late"
+    log.warning("skip tap refused action=%s status=%s", action_id, status)
+    return "failed"
+
+
+async def _handle_skip_tap(
+    plugin, event_context, action_id: str, *, tg_id: str, chat_id: str, lang: str, event_name: str, is_group: bool
+) -> None:
+    """A Skip tap is applied here, never by the model.
+
+    The model rejected the draft, then found its own "Rejected" in the history with no tool call
+    beside it (LangBot keeps a streamed reply's last piece alone) and told the group that it had
+    never run the tool (Competera, 5 of 7 skips, 2026-12-14 to 12-24). The card already says
+    Skipped, so only a skip that did not happen gets a message.
+    """
+    event_context.prevent_default()
+    event_context.prevent_postorder()
+    result = await _skip_draft(plugin, action_id, tg_id, chat_id)
+    group = {"group": is_group, "lang": lang}
+    await plugin.ingest(
+        telegram_user_id=tg_id,
+        telegram_chat_id=chat_id,
+        direction="in",
+        text=f"reject action_id={action_id}",
+        telegram_message_id=_message_id(event_context.event.message_chain),
+        meta={"event": event_name, "kind": "skip_tap", "result": result, "skipped": result == "skipped", **group},
+    )
+    if result == "skipped":
+        return
+    text = i18n.t(lang, "skip_late" if result == "late" else "skip_failed")
+    out = await plugin._tg("sendMessage", {"chat_id": chat_id, "text": text})
+    if not out.get("ok"):
+        await event_context.reply(platform_message.MessageChain([platform_message.Plain(text=text)]))
+    await plugin.ingest(
+        telegram_user_id=tg_id,
+        telegram_chat_id=chat_id,
+        direction="out",
+        text=text,
+        meta={"kind": f"skip_{result}", **group},
+    )
+
+
 async def _handle_inbound(plugin, event_context, *, event_name: str, is_group: bool) -> None:
     event = event_context.event
     text = _plain_text(event.message_chain)
@@ -282,6 +359,14 @@ async def _handle_inbound(plugin, event_context, *, event_name: str, is_group: b
             previous=plugin.lang_for(tg_id),
         ),
     )
+
+    skip = _SKIP_TAP_RE.match(text)
+    if skip:
+        await _handle_skip_tap(
+            plugin, event_context, skip.group(1),
+            tg_id=tg_id, chat_id=chat_id, lang=lang, event_name=event_name, is_group=is_group,
+        )
+        return
 
     meta = {"event": event_name, "lang": lang, "group": is_group}
     if quote:

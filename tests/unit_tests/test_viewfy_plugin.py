@@ -602,3 +602,115 @@ def test_the_post_link_escapes_what_each_parse_mode_needs(plugin):
     assert md == '\n\n[Open \\(the\\) post\\.](https://x.test/a\\\\b\\)c?d=1&e="2")'
     assert htm == '\n\n<a href="https://x.test/a\\b)c?d=1&amp;e=&quot;2&quot;">Open (the) post.</a>'
     assert plain == '\n\nOpen (the) post.: https://x.test/a\\b)c?d=1&e="2"'
+
+
+# A Skip tap (2026-12-24): applied in code. The model used to apply it, lost its own tool call from the history and
+# told Competera's group that the draft may still be waiting.
+
+DRAFT = '0b0e9a0e-6a5f-4c57-9d0e-2f3f6a1f8f11'
+REJECTED = {'summary': 'LinkedIn draft rejected.', 'data': {'action': {'id': DRAFT, 'status': 'rejected'}}}
+TIMEOUT = {'_http_status': 0, 'detail': 'timed out'}
+
+
+def _refused(status: str) -> dict:
+    """Viewfy's answer for a draft no longer waiting (app/routers/agent.py wraps the tool's result in detail)."""
+    error = f'Action is {status}, not draft'
+    return {'_http_status': 400, 'detail': {'summary': error, 'data': {'code': 'conflict'}, 'error': error}}
+
+
+class _Skipper(_Viewfy):
+    """Viewfy behind a Skip tap: one answer per call, and what the chat was sent."""
+
+    def __init__(self, *answers, rows=(), sends=True):
+        super().__init__({'items': list(rows)})
+        self.answers, self.calls, self.messages, self.sends = list(answers), [], [], sends
+
+    async def call_agent(self, tool, params, telegram_user_id, telegram_chat_id=None):
+        self.calls.append((tool, params, telegram_user_id, telegram_chat_id))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return json.dumps(answer)
+
+    async def _tg(self, method, body=None):
+        self.messages.append(body['text'])
+        return {'ok': self.sends}
+
+
+async def _tap(monkeypatch, viewfy, action_id=DRAFT, chat='-1001'):
+    ingest = _ingest_module(monkeypatch)
+    ctx = _Context(f'reject action_id={action_id}', sender='777', chat=chat)
+    await ingest._handle_inbound(
+        viewfy, ctx, event_name='GroupMessageReceived' if chat.startswith('-') else 'PersonMessageReceived',
+        is_group=chat.startswith('-'),
+    )
+    return ctx
+
+
+@pytest.mark.parametrize('chat', ['-1001', '777'])
+async def test_a_skip_tap_rejects_the_draft_without_the_model_or_a_message(plugin, monkeypatch, chat):
+    viewfy = _Skipper(REJECTED)
+    ctx = await _tap(monkeypatch, viewfy, chat=chat)
+    assert ctx.stopped and viewfy.messages == []
+    assert viewfy.calls == [('scout_approve', {'action_id': DRAFT, 'decision': 'reject'}, '777', chat)]
+    (row,) = viewfy.ingested
+    assert row['direction'] == 'in' and row['meta']['skipped'] is True and row['meta']['kind'] == 'skip_tap'
+
+
+async def test_several_skips_in_a_row_each_reject_their_own_draft_in_silence(plugin, monkeypatch):
+    ids = [str(uuid.uuid4()) for _ in range(7)]
+    viewfy = _Skipper(*[REJECTED] * 7)
+    for i in ids:
+        assert (await _tap(monkeypatch, viewfy, i)).stopped
+    assert [c[1]['action_id'] for c in viewfy.calls] == ids
+    assert viewfy.messages == [] and all(r['meta']['skipped'] for r in viewfy.ingested)
+
+
+async def test_a_skip_whose_answer_was_lost_is_asked_once_more(plugin, monkeypatch):
+    viewfy = _Skipper(TIMEOUT, _refused('rejected'))
+    await _tap(monkeypatch, viewfy)
+    assert len(viewfy.calls) == 2 and viewfy.messages == [] and viewfy.ingested[0]['meta']['skipped']
+
+
+@pytest.mark.parametrize(
+    'answers, result, start',
+    [
+        ((_refused('posted'),), 'late', 'That draft was already handled'),
+        ((TIMEOUT, TIMEOUT), 'failed', "I couldn't confirm that skip"),
+        (({'_http_status': 502, 'detail': 'bad gateway'},) * 2, 'failed', "I couldn't confirm that skip"),
+        (({'_http_status': 404, 'detail': {'data': {'code': 'not_found'}}},), 'failed', "I couldn't confirm that skip"),
+        (({'summary': 'Join-product button already sent.', 'data': {'button_sent': True}},), 'failed', "I couldn't confirm"),
+        ((RuntimeError('boom'),), 'failed', "I couldn't confirm that skip"),
+    ],
+)
+async def test_a_skip_that_did_not_happen_is_said_in_the_chat(plugin, monkeypatch, answers, result, start):
+    viewfy = _Skipper(*answers)
+    ctx = await _tap(monkeypatch, viewfy)
+    assert ctx.stopped and viewfy.answers == []
+    (text,) = viewfy.messages
+    assert text.startswith(start)
+    tap, said = viewfy.ingested
+    assert tap['meta']['skipped'] is False and tap['meta']['result'] == result and said['text'] == text
+
+
+async def test_an_approve_tap_and_a_typed_message_still_reach_the_model(plugin, monkeypatch):
+    ingest = _ingest_module(monkeypatch)
+    for text in (f'approve action_id={DRAFT}', 'reject the second one', f'reject action_id={DRAFT} please'):
+        viewfy, ctx = _Skipper(), _Context(text, sender='777', chat='777')
+        await ingest._handle_inbound(viewfy, ctx, event_name='PersonMessageReceived', is_group=False)
+        assert not ctx.stopped and viewfy.calls == [], text
+
+
+async def test_the_group_context_never_hands_the_model_a_skip_tap_to_run_again(plugin, monkeypatch):
+    ingest = _ingest_module(monkeypatch)
+    tap = f'reject action_id={DRAFT}'
+    rows = [
+        {'direction': 'in', 'text': tap, 'sender_name': 'Alex', 'meta': {'event': 'GroupMessageReceived'}},
+        {'direction': 'in', 'text': tap, 'sender_name': 'Alex', 'meta': {'kind': 'skip_tap', 'skipped': True}},
+        {'direction': 'in', 'text': tap, 'sender_name': 'Alex', 'meta': {'kind': 'skip_tap', 'skipped': False}},
+        {'direction': 'in', 'text': 'any news on the drafts?', 'sender_name': 'Mary', 'meta': {}},
+    ]
+    block = await ingest._group_context_block(_Skipper(rows=rows), '-1001', 'hey')
+    assert 'action_id' not in block and block.count('[Alex]') == 1
+    assert '[Alex]: (tapped Skip on a draft card; that draft is skipped, nothing to do)' in block
+    assert '[Mary]: any news on the drafts?' in block

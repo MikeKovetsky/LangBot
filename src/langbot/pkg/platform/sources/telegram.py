@@ -494,7 +494,7 @@ class TelegramAdapter(abstract_platform_adapter.AbstractMessagePlatformAdapter):
                         action_id = raw.split(':', 2)[2].strip()
                         if not action_id:
                             return
-                        # Diegetic label in chat edit; LLM gets action_id for scout_approve.
+                        # Diegetic label in chat edit. The Viewfy plugin applies a reject itself; an approve goes to the LLM.
                         try:
                             await query.edit_message_text(
                                 **vf_decision_edit_kwargs(query.message, decision)
